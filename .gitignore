@@ -1,0 +1,16 @@
+# Personal config and download list — never commit these.
+# settings.json holds your HuggingFace token / Civitai API key.
+settings.json
+state.json
+
+# Partial downloads
+*.part
+
+# Personal scratch notes (contents folded into README "Known issues")
+TODO.txt
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
