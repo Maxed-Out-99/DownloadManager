@@ -55,9 +55,11 @@ See `settings.example.json` for the shape.
 
 ## Known issues
 
-- **Resume All doesn't resume everything.** With more than `max_concurrent`
-  downloads paused, only that many restart; the rest stay paused instead of
-  returning to the queue. Resume them individually as slots free up.
+- **Resume All may not resume everything** *(possibly fixed — needs
+  confirmation).* With more than `max_concurrent` downloads paused, only that
+  many restarted; the rest stayed paused instead of returning to the queue. If
+  you hit this, please open an issue with your `max_concurrent` setting and how
+  many downloads were paused.
 
 Planned: per-download scheduling (start at a set time), a details panel showing
 the original URL, and a Clear All button next to Pause/Resume All.
