@@ -26,6 +26,7 @@ READ_TIMEOUT = 60           # a stalled connection recovers after this
 
 # statuses
 QUEUED = "queued"
+SCHEDULED = "scheduled"
 STARTING = "starting"
 DOWNLOADING = "downloading"
 RECONNECTING = "reconnecting"
@@ -110,17 +111,20 @@ class FatalDownloadError(Exception):
 
 
 class Task:
-    def __init__(self, url, dest_dir, filename=None, task_id=None):
+    def __init__(self, url, dest_dir, filename=None, task_id=None, scheduled_at=None):
         self.id = task_id or uuid.uuid4().hex[:12]
         self.url = url
         self.dest_dir = dest_dir
         self.filename = filename            # None until known from server
+        self.display_filename = None        # metadata only; never changes partial-file paths
         self.total = None                   # bytes, None if unknown
         self.downloaded = 0
-        self.status = QUEUED
+        self.status = SCHEDULED if scheduled_at is not None else QUEUED
+        self.scheduled_at = scheduled_at     # local start time as a Unix timestamp
         self.error_msg = ""
         self.etag = None
         self.added_at = time.time()
+        self.completed_at = None
         self.retry_count = 0
 
         # runtime only
@@ -130,24 +134,34 @@ class Task:
         self._pause = threading.Event()
         self._cancel = threading.Event()
         self._thread = None
+        self._resume_requested = False
+        self._metadata_busy = False
+        self._metadata_retry_at = 0
+        self.metadata_failed = False
 
     # ---------- persistence ----------
     def to_dict(self):
         return {
             "id": self.id, "url": self.url, "dest_dir": self.dest_dir,
             "filename": self.filename, "total": self.total,
+            "display_filename": self.display_filename,
             "status": self.status, "error_msg": self.error_msg,
             "etag": self.etag, "added_at": self.added_at,
+            "scheduled_at": self.scheduled_at,
+            "completed_at": self.completed_at,
         }
 
     @classmethod
     def from_dict(cls, d):
-        t = cls(d["url"], d["dest_dir"], d.get("filename"), d.get("id"))
+        t = cls(d["url"], d["dest_dir"], d.get("filename"), d.get("id"),
+                d.get("scheduled_at"))
         t.total = d.get("total")
+        t.display_filename = d.get("display_filename")
         t.status = d.get("status", PAUSED)
         t.error_msg = d.get("error_msg", "")
         t.etag = d.get("etag")
         t.added_at = d.get("added_at", time.time())
+        t.completed_at = d.get("completed_at")
         # anything that was mid-flight when the app closed becomes paused
         if t.status in ACTIVE_STATUSES or t.status == QUEUED:
             t.status = PAUSED
@@ -201,45 +215,69 @@ class DownloadManager:
         self.tasks = []
         self.lock = threading.RLock()
         self._dirty = False
+        self._closing = False
         self.load_state()
 
     # ==================== public API ====================
-    def add(self, url, dest_dir, filename=None):
+    def add(self, url, dest_dir, filename=None, scheduled_at=None):
         url = url.strip()
         os.makedirs(dest_dir, exist_ok=True)
-        task = Task(url, dest_dir, filename)
+        task = Task(url, dest_dir, filename, scheduled_at=scheduled_at)
         if not task.filename:
             task.filename = None  # resolved from server headers at start
         with self.lock:
-            self.tasks.insert(0, task)
+            self.tasks.append(task)
         self._dirty = True
         self.pump()
         return task
 
     def pause(self, task):
+        task._resume_requested = False
         if task.status in ACTIVE_STATUSES:
             task._pause.set()
-        elif task.status == QUEUED:
+        elif task.status in (QUEUED, SCHEDULED):
             task.status = PAUSED
             self._dirty = True
 
-    def resume(self, task):
+    def resume(self, task, pump=True):
+        if task._pause.is_set() and task._thread and task._thread.is_alive():
+            task._resume_requested = True
+            return
         if task.status in (PAUSED, ERROR, CANCELED):
+            task._resume_requested = False
             task._pause.clear()
             task._cancel.clear()
             task.error_msg = ""
-            task.status = QUEUED
+            task.status = (SCHEDULED if task.scheduled_at and task.scheduled_at > time.time()
+                           else QUEUED)
+            if task.status == QUEUED:
+                task.scheduled_at = None
             task.refresh_downloaded_from_disk()
+            self._dirty = True
+            if pump:
+                self.pump()
+
+    def start_now(self, task):
+        if task.status == SCHEDULED:
+            task.scheduled_at = None
+            task.status = QUEUED
             self._dirty = True
             self.pump()
 
+    def reschedule(self, task, scheduled_at):
+        if task.status == SCHEDULED and scheduled_at > time.time():
+            task.scheduled_at = scheduled_at
+            self._dirty = True
+
     def cancel(self, task):
         """Stop and discard partial data."""
+        task._resume_requested = False
         if task.status in ACTIVE_STATUSES:
             task._cancel.set()
         else:
             self._delete_part(task)
             task.status = CANCELED
+            task.scheduled_at = None
             task.downloaded = 0
             self._dirty = True
 
@@ -264,13 +302,34 @@ class DownloadManager:
     def resume_all(self):
         with self.lock:
             for t in self.tasks:
-                if t.status in (PAUSED, ERROR):
-                    self.resume(t)
+                if t.status in (PAUSED, ERROR) or t._pause.is_set():
+                    self.resume(t, pump=False)
+            self.pump()
+
+    def ordered_tasks(self):
+        """Queue first, then newest completions; list order is queue priority."""
+        with self.lock:
+            pending = [t for t in self.tasks if t.status != COMPLETED]
+            done = sorted((t for t in self.tasks if t.status == COMPLETED),
+                          key=lambda t: t.completed_at or t.added_at, reverse=True)
+            return pending + done
+
+    def move(self, task, index):
+        with self.lock:
+            pending = [t for t in self.tasks if t.status != COMPLETED]
+            if task not in pending:
+                return
+            pending.remove(task)
+            pending.insert(max(0, min(index, len(pending))), task)
+            self.tasks = pending + [t for t in self.tasks if t.status == COMPLETED]
+            self._dirty = True
 
     def shutdown(self):
+        self._closing = True
         with self.lock:
             for t in self.tasks:
                 if t.status in ACTIVE_STATUSES:
+                    t._resume_requested = False
                     t._pause.set()
         # give worker threads a moment to close files
         deadline = time.time() + 5
@@ -283,12 +342,71 @@ class DownloadManager:
         self.save_state(force=True)
 
     # ==================== scheduling ====================
+    def resolve_filenames(self):
+        """Fetch headers in at most two background requests, independently of slots.
+
+        Streamed GET handles services that do not support HEAD; the body is never
+        consumed or written. Display metadata cannot rename a live partial file.
+        """
+        with self.lock:
+            if self._closing:
+                return
+            busy = sum(t._metadata_busy for t in self.tasks)
+            for task in self.tasks:
+                if busy >= 2:
+                    break
+                if (task.filename or task.display_filename or task._metadata_busy
+                        or task.status in (COMPLETED, CANCELED)
+                        or task._metadata_retry_at > time.time()):
+                    continue
+                task._metadata_busy = True
+                busy += 1
+                threading.Thread(target=self._resolve_filename, args=(task,), daemon=True).start()
+
+    def _resolve_filename(self, task):
+        name = None
+        try:
+            url, headers = self._auth_for(task.url)
+            with requests.Session() as session:
+                with session.get(url, headers=headers, stream=True, allow_redirects=True,
+                                 timeout=(10, 15)) as response:
+                    response.raise_for_status()
+                    if "text/html" not in response.headers.get("Content-Type", "").lower():
+                        name = filename_from_cd(response.headers.get("Content-Disposition"))
+                        if not name:
+                            candidate = filename_from_url(response.url)
+                            if candidate and "." in candidate:
+                                name = candidate
+        except (requests.RequestException, OSError, ValueError):
+            pass
+        finally:
+            with self.lock:
+                task._metadata_busy = False
+                task.metadata_failed = not bool(name)
+                task._metadata_retry_at = time.time() + 60
+                if name and task in self.tasks and not self._closing:
+                    task.display_filename = name
+                    self._dirty = True
+
     def pump(self):
-        """Start queued tasks while there are free slots."""
+        """Release due schedules, then start queued tasks while slots are free."""
         max_conc = int(self.get_settings().get("max_concurrent", 2))
         with self.lock:
+            now = time.time()
+            for t in self.tasks:
+                if (t._resume_requested and t.status == PAUSED
+                        and (t._thread is None or not t._thread.is_alive())):
+                    self.resume(t, pump=False)
+                if t.status == SCHEDULED and t.scheduled_at is not None and t.scheduled_at <= now:
+                    t.status = QUEUED
+                    t.scheduled_at = None
+                    self._dirty = True
             active = sum(1 for t in self.tasks if t.status in ACTIVE_STATUSES)
-            for t in reversed(self.tasks):  # oldest added first
+            # A resumed worker may still be closing its connection. Reserve its
+            # slot until it exits so a later item cannot jump ahead of it.
+            active += sum(1 for t in self.tasks if t.status == QUEUED
+                          and t._thread is not None and t._thread.is_alive())
+            for t in self.tasks:  # persisted queue priority
                 if active >= max_conc:
                     break
                 if t.status == QUEUED and (t._thread is None or not t._thread.is_alive()):
@@ -296,7 +414,7 @@ class DownloadManager:
                     t._thread = threading.Thread(target=self._worker, args=(t,), daemon=True)
                     t._thread.start()
                     active += 1
-        self._dirty = True
+                    self._dirty = True
 
     # ==================== worker ====================
     def _auth_for(self, url):
@@ -358,6 +476,12 @@ class DownloadManager:
                     backoff = min(MAX_BACKOFF, backoff * 2)
         finally:
             session.close()
+            with self.lock:
+                if task._resume_requested and task.status == PAUSED:
+                    task._resume_requested = False
+                    task._pause.clear()
+                    task.status = QUEUED
+                    self._dirty = True
             self.pump()
 
     def _attempt(self, session, task):
@@ -479,6 +603,7 @@ class DownloadManager:
         final = os.path.join(task.dest_dir, self._dedupe_name(task.dest_dir, task.filename))
         task.filename = os.path.basename(final)
         os.replace(part, final)
+        task.completed_at = time.time()
         task.status = COMPLETED
         task.speed = 0.0
         task.eta = None
@@ -520,6 +645,9 @@ class DownloadManager:
                 data = json.load(f)
             with self.lock:
                 self.tasks = [Task.from_dict(d) for d in data.get("tasks", [])]
+                if data.get("queue_version", 0) < 1:
+                    self.tasks.reverse()
+                    self.tasks.sort(key=lambda t: t.added_at)
         except (OSError, ValueError, KeyError):
             self.tasks = []
 
@@ -528,7 +656,7 @@ class DownloadManager:
             return
         self._dirty = False
         with self.lock:
-            data = {"tasks": [t.to_dict() for t in self.tasks]}
+            data = {"queue_version": 1, "tasks": [t.to_dict() for t in self.tasks]}
         tmp = self.state_path + ".tmp"
         try:
             with open(tmp, "w", encoding="utf-8") as f:
